@@ -7,6 +7,13 @@ createApp({
     const loading = ref(true);
     const submitting = ref(false);
     const activeUsersCount = ref(0);
+    const service = ref({ paused: false });
+    const blocked = ref(!!window.__INITIAL_DATA__?.blocked);
+    const serviceDraft = ref({});
+    const closeDate = ref('');
+    const ops = ref(null);
+    const verification = reactive({ key: '', evidence: '' });
+    const pauseError = ref('');
     
     // Datos del usuario y app
     const user = ref({});
@@ -144,7 +151,7 @@ createApp({
     };
 
     const startHeartbeat = () => {
-       if (!activeUser.value?.email) return;
+       if (!activeUser.value?.email && !blocked.value) return;
        if (heartbeatTimer.value) return;
        runHeartbeat();
        heartbeatTimer.value = window.setInterval(runHeartbeat, 45000);
@@ -159,6 +166,18 @@ createApp({
     const runHeartbeat = () => {
        google.script.run
          .withSuccessHandler(res => {
+            if (res?.blocked) {
+               if (!blocked.value) stopChefGame();
+               service.value = res.service;
+               blocked.value = true;
+               return;
+            }
+            if (blocked.value) {
+               if (res?.denied) pauseError.value = 'El servicio se reanudó. Abre de nuevo la aplicación para revisar tu acceso.';
+               else if (res?.service && !loading.value) loadData();
+               return;
+            }
+            if (res?.service && res.service.revision >= (service.value.revision || 0)) service.value = res.service;
             if (res && res.count !== null) {
                activeUsersCount.value = res.count;
             }
@@ -483,6 +502,7 @@ createApp({
     });
 
     const isCutoffPassed = computed(() => {
+      if (service.value.paused) return true;
       if (!currentDate.value) return true;
       if (dates.value.length === 0) return true;
       return !dates.value.some(d => d.value === currentDate.value);
@@ -566,6 +586,7 @@ createApp({
 
     // Validar items específicos
     const isItemDisabled = (cat, item) => {
+       if (service.value.paused) return true;
        if (isCatDisabled(cat)) return true;
        // Si Granos está seleccionado, y estamos en Arroces, solo Arroz Blanco está permitido.
        if (cat === 'Arroces' && selectedCats.value.includes('Granos')) {
@@ -603,6 +624,15 @@ createApp({
     // === ACCIONES (ACTIONS) ===
 
     const applyInitData = (res) => {
+      if (res.service) {
+        service.value = res.service;
+        serviceDraft.value = { ...res.service };
+      }
+      blocked.value = !!res.blocked;
+      if (blocked.value) {
+        startHeartbeat();
+        return;
+      }
       if (res.empty) {
         dates.value = [];
         menu.value = {};
@@ -1467,6 +1497,7 @@ createApp({
                const map = {};
                adminState.departments.forEach(d => map[d.id] = d.nombre);
                adminState.deptMap = map;
+               if (adminState.tab === 'CONFIG' && isAdminGen.value && !ops.value) loadOps();
             } else {
                if (!options.silent) showModal(res.msg, "Error");
             }
@@ -1592,8 +1623,91 @@ createApp({
     };
 
     // Config Actions
+    const opsTime = ms => ms ? new Date(ms).toLocaleString('es-DO', {
+      timeZone: 'America/Santo_Domingo', day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit'
+    }) : 'Sin registro';
+
+    const opsFailure = err => {
+      adminState.loading = false;
+      ops.value = null;
+      showModal(err?.message || 'Revisa la conexión e intenta de nuevo.', 'Operación pendiente');
+    };
+
+    const loadOps = (message = '', resetDraft = false) => {
+      adminState.loading = true;
+      google.script.run.withFailureHandler(opsFailure).withSuccessHandler(result => {
+        adminState.loading = false;
+        ops.value = result;
+        service.value = result.service;
+        if (resetDraft) serviceDraft.value = { ...result.service };
+        if (result.due) closeDate.value = result.due.date;
+        verification.key = '';
+        verification.evidence = '';
+        if (message) showModal(message, 'Resultado');
+      }).apiGetCloseStatus(closeDate.value);
+    };
+
+    const saveService = toggle => {
+      if (adminState.loading) return;
+      const draft = serviceDraft.value;
+      if (!draft.title?.trim() || draft.title.length > 100 || draft.subtitle.length > 180 || draft.text.length > 1200) {
+        return showModal('Escribe un título y revisa el tamaño de los textos.');
+      }
+      const input = { ...draft, paused: toggle ? !service.value.paused : service.value.paused };
+      const save = () => {
+        adminState.loading = true;
+        google.script.run.withFailureHandler(opsFailure).withSuccessHandler(state => {
+          service.value = state;
+          serviceDraft.value = { ...state };
+          if (toggle) loadOps(state.paused ? 'Servicio en pausa. TI ya recibe el menú vacío.' : 'Servicio reanudado.');
+          else {
+            adminState.loading = false;
+            showModal('El aviso se guardó sin cambiar el estado del servicio.', 'Aviso guardado');
+          }
+        }).apiSaveServiceState(input);
+      };
+      if (!toggle) return save();
+      showModal(input.paused
+        ? 'Se detendrán los pedidos, reportes y correos. TI recibirá un menú vacío. Se conservarán los datos y solo tendrán acceso los administradores generales.'
+        : 'Se mostrarán los menús vigentes y volverán a funcionar los pedidos y envíos programados. Revisa antes las fechas cargadas.',
+        input.paused ? '¿Pausar el servicio?' : '¿Reanudar el servicio?', 'CONFIRM', save);
+    };
+
+    const recoverClose = () => {
+      const status = ops.value;
+      if (adminState.loading || !status?.canRecover || status.view.date !== closeDate.value) return;
+      const { date, token, reports } = status.view;
+      const count = reports.filter(r => r.actions.length).length;
+      showModal('Consumo del ' + date + '. ' + (count
+        ? 'Se procesarán los ' + count + ' reportes marcados como pendientes. Los envíos confirmados no se repetirán.'
+        : 'Se registrará un cierre sin pedidos.') + ' Los pedidos seguirán cerrados.',
+        '¿Recuperar este cierre?', 'CONFIRM', () => {
+          adminState.loading = true;
+          google.script.run.withFailureHandler(opsFailure).withSuccessHandler(r => {
+            loadOps(r.msg + ' Archivos nuevos ' + r.created + ' · Reutilizados ' + r.reused + ' · Pendientes ' + r.pending);
+          }).apiRecoverClose(date, token);
+        });
+    };
+
+    const reconcileDelivery = (report, sent) => {
+      const { date, token } = ops.value.view;
+      const evidence = verification.evidence.trim();
+      if (evidence.length < 8 || evidence.length > 400) return showModal('Describe la evidencia revisada (8 a 400 caracteres).');
+      showModal(report.name + ' · ' + date + '. Confirmas que verificaste los archivos y que el correo ' +
+        (sent ? 'ya se envió. No se repetirá.' : 'no salió. Quedará pendiente para una recuperación posterior.'),
+        '¿Guardar verificación?', 'CONFIRM', () => {
+          adminState.loading = true;
+          google.script.run.withFailureHandler(opsFailure).withSuccessHandler(r => loadOps(r.msg))
+            .apiReconcileDelivery(date, token, report.key, sent, evidence);
+        });
+    };
+
     const saveConfig = () => {
        const payload = { ...adminState.config };
+       if (['HORA_ENVIO', 'HORA_ENVIO_VIERNES', 'HORA_RECORDATORIO'].some(key => payload[key] !== undefined &&
+           !(key === 'HORA_ENVIO_VIERNES' && !payload[key]) && !/^([01]?\d|2[0-3]):[0-5]\d$/.test(payload[key]))) {
+         return showModal('Verifica las horas de envío y de recordatorio.');
+       }
 
        // Validación de formato de hora
        if (payload['HORA_ENVIO']) {
@@ -1640,7 +1754,11 @@ createApp({
        adminState.loading = true;
        google.script.run.withSuccessHandler(res => {
           adminState.loading = false;
-          if(res.ok) { adminState.configEdit = false; loadAdminData(true); }
+          if(res.ok) {
+            adminState.configEdit = false;
+            ops.value = null;
+            loadAdminData(true);
+          }
           else showModal(res.msg, "Error");
        }).withFailureHandler(err => {
           adminState.loading = false;
@@ -1649,6 +1767,7 @@ createApp({
     };
 
     const runTestDailyCloseEmails = () => {
+       if (service.value.paused) return;
        if (!isTestEmailMode.value) return;
        if (!String(adminState.config['TEST_EMAIL_DEST'] || '').trim()) {
           showModal("Configura TEST_EMAIL_DEST antes de enviar la prueba.", "Modo prueba");
@@ -2374,6 +2493,7 @@ createApp({
     };
 
     const submitOrder = () => {
+       if (service.value.paused) return;
       if (hasBlockingErrors.value) return;
       
       submitting.value = true;
@@ -2554,6 +2674,8 @@ createApp({
 
     return {
       // Estado
+      service, serviceDraft, blocked, pauseError, closeDate, ops, verification,
+      loadOps, saveService, recoverClose, reconcileDelivery, opsTime,
       loading, submitting, user, menu, myOrder, adminData, 
       currentDate, dates, comments,
       summaryDateStart, summaryDateEnd, activeUsersCount,

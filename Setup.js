@@ -17,6 +17,7 @@ const USER_GAME_HEADERS = [
  */
 function setupSheetsAndConfig(){
   const must = [
+    { name: 'RegistroCierres', headers: closeLogHeaders_() },
     {
       name: 'Config', 
       headers: ['key', 'value', 'description']

@@ -14,7 +14,19 @@
   </script>
 </head>
 <body class="bg-gray-50 text-gray-800 antialiased selection:bg-blue-100 selection:text-blue-800">
-  <div id="app" class="min-h-screen flex flex-col">
+  <div id="app" class="min-h-screen flex flex-col" v-cloak>
+    <main v-if="blocked" class="pause-page">
+      <article class="pause-card" role="status">
+        <span class="pause-mark"><i class="fa-solid fa-utensils"></i></span>
+        <p class="pause-label">Almuerzo preempacado</p>
+        <h1>{{ service.title }}</h1>
+        <p v-if="service.subtitle" class="pause-subtitle">{{ service.subtitle }}</p>
+        <p v-if="service.text" class="pause-body">{{ service.text }}</p>
+        <p v-if="pauseError" class="pause-body">{{ pauseError }}</p>
+        <i v-if="loading" class="fa-solid fa-circle-notch fa-spin mt-5 text-blue-600"></i>
+      </article>
+    </main>
+    <template v-else>
     
     <!-- Top Tier Header -->
     <header class="bg-white/80 backdrop-blur-md sticky top-0 z-50 border-b border-gray-200/50 supports-[backdrop-filter]:bg-white/60">
@@ -34,9 +46,9 @@
         </div>
 
         <!-- User Actions -->
-        <div class="flex items-center gap-3 md:gap-4">
+        <div class="app-header-actions flex items-center gap-3 md:gap-4">
           <div v-if="isAdminGen && activeUsersCount > 0" 
-                class="flex items-center gap-2 text-blue-600 bg-blue-50 px-3 py-1.5 rounded-full border border-blue-100 shadow-sm mr-1 cursor-help transition-all hover:bg-blue-100" 
+                class="app-online-count flex items-center gap-2 text-blue-600 bg-blue-50 px-3 py-1.5 rounded-full border border-blue-100 shadow-sm mr-1 cursor-help transition-all hover:bg-blue-100"
                 title="Usuarios activos en la plataforma en los últimos 5 min">
               <i class="fa-solid fa-user text-xs"></i>
               <span class="text-xs font-bold font-mono">{{ activeUsersCount }}</span>
@@ -72,7 +84,7 @@
              <i :class="['fa-solid text-sm', remindersEnabled ? 'fa-bell' : 'fa-bell-slash']"></i>
            </button>
 
-           <div class="flex items-center gap-3 pl-4 border-l border-gray-200">
+           <div class="app-header-user flex items-center gap-3 pl-4 border-l border-gray-200">
               <button @click="openChefRanking"
                 class="chef-score-pill"
                 title="Ver ranking mensual">
@@ -90,6 +102,9 @@
         </div>
       </div>
     </header>
+    <p v-if="service.paused && isAdminGen" class="bg-amber-100 text-amber-950 px-4 py-3 text-center text-sm font-semibold">
+      <i class="fa-solid fa-circle-pause mr-1"></i> Servicio en pausa. Pedidos, correos y publicación del menú en TI suspendidos.
+    </p>
 
     <!-- Loading Overlay -->
     <div v-if="loading" class="fixed inset-0 bg-white/90 backdrop-blur-sm z-[60] flex flex-col items-center justify-center transition-all duration-300">
@@ -644,7 +659,7 @@
       <div v-if="viewMode === 'ADMIN'" class="relative animate-fade-in min-h-[500px]">
 
          <!-- Admin Spinner -->
-         <div v-if="adminState.loading" class="absolute inset-0 bg-white/80 backdrop-blur-sm z-50 flex items-center justify-center rounded-3xl transition-all">
+         <div v-if="adminState.loading" class="absolute inset-0 bg-white/80 backdrop-blur-sm z-50 flex items-center justify-center rounded-3xl transition-all" :class="{ 'ops-loading': adminState.tab === 'CONFIG' }">
             <div class="flex flex-col items-center gap-3">
                <div class="w-12 h-12 border-4 border-blue-100 border-t-blue-600 rounded-full animate-spin"></div>
                <span class="text-xs font-bold text-blue-600 uppercase tracking-widest animate-pulse">Cargando...</span>
@@ -661,7 +676,7 @@
             </button>
             <template v-if="isAdminGen">
                <button v-for="tab in ['DEPTOS', 'CONFIG', 'MENU', 'DIAS_LIBRES']" :key="tab"
-                  @click="adminState.tab = tab"
+                  @click="adminState.tab = tab; if (tab === 'CONFIG') loadOps('', true)"
                   :class="['px-4 py-2 font-bold text-xs rounded-t-lg border-b-2 transition-all whitespace-nowrap', adminState.tab === tab ? 'border-blue-600 text-blue-600 bg-blue-50/50' : 'border-transparent text-gray-500 hover:text-gray-700 hover:bg-gray-50']">
                   {{ tab === 'DIAS_LIBRES' ? 'CALENDARIO' : tab }}
                </button>
@@ -752,7 +767,7 @@
                         <td class="p-3 text-xs text-gray-400">{{ o.creado_por === o.email ? '(Mismo)' : o.creado_por }}</td>
                         <td class="p-3"><span class="bg-blue-50 text-blue-700 px-2 py-1 rounded text-xs font-bold">{{ o.estado }}</span></td>
                         <td class="p-3">
-                           <button @click="adminCancelOrder(o.id)" class="text-red-500 hover:bg-red-50 p-2 rounded text-xs font-bold border border-red-100">
+                           <button @click="adminCancelOrder(o.id)" :disabled="service.paused" class="text-red-500 hover:bg-red-50 p-2 rounded text-xs font-bold border border-red-100 disabled:opacity-40">
                              Cancelar
                            </button>
                         </td>
@@ -930,13 +945,110 @@
          </div>
 
          <!-- Config Module -->
-         <div v-if="adminState.tab === 'CONFIG'" class="bg-white rounded-2xl shadow-sm border border-gray-100 p-6">
+         <div v-if="adminState.tab === 'CONFIG'" class="bg-white rounded-2xl shadow-sm border border-gray-100 p-3 md:p-6">
             <div v-if="!isAdminGen" class="text-center py-10 text-gray-400">
                <i class="fa-solid fa-lock text-3xl mb-3"></i>
                <p>Solo el Administrador General puede editar la configuración.</p>
             </div>
             <div v-else>
-               <div class="flex justify-between items-center mb-6">
+               <section class="ops-panel" aria-labelledby="service-heading">
+                 <div class="ops-line">
+                   <div>
+                     <h2 id="service-heading">Servicio de almuerzo</h2>
+                     <p>Solo los administradores generales conservan el acceso durante la pausa.</p>
+                   </div>
+                   <span class="ops-badge" :class="{ warning: service.paused }">
+                     {{ service.paused ? 'En pausa' : 'Activo' }}
+                   </span>
+                 </div>
+                 <details class="ops-details">
+                   <summary>Mensaje para los usuarios y TI</summary>
+                   <label>Título<input v-model="serviceDraft.title" maxlength="100" required></label>
+                   <label>Subtítulo<input v-model="serviceDraft.subtitle" maxlength="180"></label>
+                   <label>Texto<textarea v-model="serviceDraft.text" maxlength="1200" rows="3"></textarea></label>
+                   <button @click="saveService(false)" :disabled="adminState.loading">Guardar mensaje</button>
+                 </details>
+                 <div class="ops-line">
+                   <p>Se conservan los menús y pedidos. Durante la pausa, TI recibe un menú vacío y se detienen todos los correos.</p>
+                   <button :class="service.paused ? 'ops-primary' : 'ops-pause'" @click="saveService(true)" :disabled="adminState.loading">
+                     <i class="fa-solid mr-1" :class="service.paused ? 'fa-play' : 'fa-pause'"></i>
+                     {{ service.paused ? 'Reanudar servicio' : 'Pausar servicio' }}
+                   </button>
+                 </div>
+               </section>
+
+               <section class="ops-panel" aria-labelledby="close-heading">
+                 <div class="ops-line">
+                   <div>
+                     <h2 id="close-heading">Cierre diario</h2>
+                     <p v-if="ops?.next">Cierre previsto el {{ opsTime(ops.next.time) }} para el consumo del {{ ops.next.date }}.</p>
+                   </div>
+                   <button :disabled="adminState.loading" @click="loadOps()"><i class="fa-solid fa-rotate mr-1"></i> Actualizar</button>
+                 </div>
+                 <template v-if="ops">
+                   <div class="ops-health">
+                     <p v-if="!ops.installed" class="ops-alert">La cuenta institucional debe ejecutar installTriggers para habilitar la automatización.</p>
+                     <p v-else-if="ops.schedulePending" class="ops-alert">Horarios pendientes de aplicación por la cuenta institucional.</p>
+                     <p v-else>Horarios aplicados el {{ opsTime(ops.appliedAt) }}</p>
+                     <p :class="{ 'ops-alert': ops.stale || ops.monitor.error }">
+                       Monitor · {{ opsTime(ops.monitor.at) }} {{ ops.stale ? '· Sin verificación reciente' : '' }} {{ ops.monitor.error }}
+                     </p>
+                     <p v-if="ops.alert && !ops.alert.sent" class="ops-alert">No se confirmó la alerta de {{ ops.alert.key }}. {{ ops.alert.error }}</p>
+                     <p v-if="ops.last">Última ejecución · {{ opsTime(ops.last.at) }} · Consumo {{ ops.last.date }} · {{ ops.last.state }} · {{ ops.last.source }}</p>
+                     <p v-if="ops.last?.error" class="ops-alert">{{ ops.last.error }}</p>
+                     <p v-if="ops.reminders">Recordatorios del {{ ops.reminders.date }} · {{ ops.reminders.state }} · {{ ops.reminders.sent || 0 }} enviados · {{ ops.reminders.error }}</p>
+                   </div>
+                 </template>
+                 <div class="ops-line ops-date">
+                   <label>Fecha de consumo<input type="date" v-model="closeDate" @change="loadOps()" :disabled="adminState.loading"></label>
+                   <span v-if="ops?.state && ops.due?.date === closeDate" class="ops-badge" :class="{ warning: !['COMPLETO','SIN PEDIDOS'].includes(ops.state) }">{{ ops.state }}</span>
+                 </div>
+                 <p v-if="ops?.error" class="ops-alert" role="alert">{{ ops.error }}</p>
+                 <template v-if="ops?.view && ops.view.date === closeDate">
+                   <p>Envío previsto el {{ opsTime(ops.due.time) }} · {{ ops.view.count }} pedidos</p>
+                   <div class="ops-counts">
+                     <span><strong>{{ ops.view.generated }}</strong> PDF guardados</span>
+                     <span><strong>{{ ops.view.sent }}</strong> Enviados</span>
+                     <span><strong>{{ ops.view.pending }}</strong> Pendientes</span>
+                   </div>
+                   <div v-if="ops.view.reports.length" class="ops-reports" tabindex="0" aria-label="Reportes por departamento">
+                     <article v-for="report in ops.view.reports" :key="report.key">
+                       <div class="ops-line">
+                         <strong>{{ report.name }}</strong>
+                         <span>{{ report.state }} · {{ report.attempts }} intentos</span>
+                       </div>
+                       <p>{{ report.recipients || 'Sin destinatarios' }}</p>
+                       <p>
+                         <a v-if="report.pdf" :href="'https://drive.google.com/open?id=' + report.pdf" target="_blank" rel="noopener">Ver PDF</a>
+                         <span v-else>Sin PDF</span> ·
+                         <a v-if="report.xlsx" :href="'https://drive.google.com/open?id=' + report.xlsx" target="_blank" rel="noopener">Ver Excel</a>
+                         <span v-else>Sin Excel</span>
+                       </p>
+                       <p v-if="report.error" class="ops-alert">{{ report.error }}</p>
+                       <p v-if="report.actions.length" class="font-semibold">Pendiente de {{ report.actions.join(' · ') }}</p>
+                       <template v-if="report.reconcile">
+                         <p class="ops-alert">Verifica el contenido de los archivos y la evidencia de envío antes de decidir.</p>
+                         <button v-if="verification.key !== report.key" :disabled="!ops.canReconcile" @click="verification.key = report.key; verification.evidence = ''">Conciliar envío</button>
+                         <div v-else>
+                           <label>Evidencia revisada<textarea v-model="verification.evidence" minlength="8" maxlength="400" rows="2"></textarea></label>
+                           <div class="ops-line">
+                             <button :disabled="!ops.canReconcile" @click="reconcileDelivery(report, true)">Confirmar que se envió</button>
+                             <button :disabled="!ops.canReconcile" @click="reconcileDelivery(report, false)">Confirmar que falta enviar</button>
+                           </div>
+                         </div>
+                       </template>
+                     </article>
+                   </div>
+                   <p v-if="service.paused || ops.due.paused" class="ops-alert">Los cierres suspendidos no se recuperan automáticamente.</p>
+                   <p v-else-if="ops.test" class="ops-alert">Desactiva el modo prueba para recuperar envíos reales.</p>
+                   <p v-else-if="!ops.view.pending && ops.view.sent">Todos los reportes están completos.</p>
+                   <p v-else-if="!ops.view.count">No hay pedidos para esta fecha.</p>
+                   <button class="ops-primary" :disabled="!ops.canRecover || adminState.loading || service.paused || adminState.configEdit" @click="recoverClose">
+                     {{ ops.view.count ? 'Recuperar reportes pendientes' : 'Registrar cierre sin pedidos' }}
+                   </button>
+                 </template>
+               </section>
+               <div class="flex flex-wrap gap-2 justify-between items-center mb-6">
                   <h2 class="text-xl font-bold text-gray-900">Variables del Sistema</h2>
                   <div class="flex gap-2">
                      <button v-if="adminState.configEdit" @click="adminState.configEdit = false" class="text-gray-500 hover:bg-gray-100 text-xs font-bold py-2 px-4 rounded-lg" :disabled="adminState.loading">Cancelar</button>
@@ -952,7 +1064,7 @@
                      <div class="text-xs font-black text-amber-700 uppercase tracking-wide">Modo prueba activo</div>
                      <div class="text-sm text-amber-900 font-semibold break-all">Destino: {{ adminState.config['TEST_EMAIL_DEST'] || 'Sin configurar' }}</div>
                   </div>
-                  <button @click="runTestDailyCloseEmails" class="bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold py-2 px-4 rounded-lg flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed" :disabled="adminState.loading">
+                  <button @click="runTestDailyCloseEmails" class="bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold py-2 px-4 rounded-lg flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed" :disabled="adminState.loading || service.paused">
                      <i class="fa-solid fa-paper-plane"></i> Enviar correos de prueba
                   </button>
                </div>
@@ -2038,6 +2150,7 @@
        </div>
     </div>
 
+    </template>
   </div>
   <?!= include('js'); ?>
 </body>
