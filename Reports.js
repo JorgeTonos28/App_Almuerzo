@@ -124,7 +124,10 @@ function closeFiles_(date, folder) {
       pageSize: 500, supportsAllDrives: true, includeItemsFromAllDrives: true, pageToken
     });
     for (const file of page.files || []) {
-      if (file.name.includes(stamp)) (files[file.name] ||= []).push(file);
+      if (file.name.includes(stamp)) {
+        if (!files[file.name]) files[file.name] = [];
+        files[file.name].push(file);
+      }
     }
     pageToken = page.nextPageToken;
   } while (pageToken);
