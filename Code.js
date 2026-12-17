@@ -1,7 +1,7 @@
 /**
  * Code.gs - Backend V5 (Refactor & New Features)
  */
-const APP_VERSION = 'v7.41';
+const APP_VERSION = 'v7.42';
 const SPREADSHEET_RETRY_ATTEMPTS = 4;
 const SPREADSHEET_RETRY_DELAY_MS = 1500;
 const CHEF_GAME_DAILY_LIMIT_SECONDS = 15 * 60;
@@ -3642,7 +3642,7 @@ function getGoogleHolidayData_(since) {
   const cached = readJsonCache_(key);
   if (cached) return cached;
   try {
-    const calendar = CalendarApp.getCalendarById('es.do#holiday@group.v.calendar.google.com');
+    const calendar = CalendarApp.getCalendarById('es-us.do#holiday@group.v.calendar.google.com');
     if (!calendar) throw new Error('Calendario no accesible.');
     const start = new Date((since || getTodayYmd_()) + 'T00:00:00');
     const end = new Date(start); end.setFullYear(end.getFullYear() + 1);
