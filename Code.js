@@ -1,7 +1,7 @@
 /**
  * Code.gs - Backend V5 (Refactor & New Features)
  */
-const APP_VERSION = 'v7.40';
+const APP_VERSION = 'v7.42';
 const SPREADSHEET_RETRY_ATTEMPTS = 4;
 const SPREADSHEET_RETRY_DELAY_MS = 1500;
 const CHEF_GAME_DAILY_LIMIT_SECONDS = 15 * 60;
@@ -35,11 +35,14 @@ function doGet(e) {
   }
 
   const t = HtmlService.createTemplateFromFile('index');
-  const user = getUserInfo_();
+  const user = lookupUserInfo_();
+  const service = serviceState_();
   t.signatureUrl = '';
   t.initialDataJson = 'null';
 
-  if (!user || user.estado !== 'ACTIVO') {
+  if (service.paused && !isGeneralAdmin_(user)) {
+    t.initialDataJson = serializeForInlineScript_({ ok: true, blocked: true, service });
+  } else if (!user || user.estado !== 'ACTIVO') {
     const denied = HtmlService.createTemplateFromFile('Denied');
     denied.signatureUrl = getSignatureDataUrl_();
     denied.email = Session.getActiveUser().getEmail().toLowerCase();
@@ -48,12 +51,11 @@ function doGet(e) {
       .setTitle('Acceso Denegado')
       .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL)
       .addMetaTag('viewport', 'width=device-width, initial-scale=1');
+  } else {
+    t.signatureUrl = getSignatureDataUrl_();
+    t.initialDataJson = serializeForInlineScript_(apiGetInitData());
   }
-
-  t.user = user;
   t.appVersion = APP_VERSION;
-  t.signatureUrl = getSignatureDataUrl_();
-  t.initialDataJson = serializeForInlineScript_(apiGetInitData());
 
   return t.evaluate()
     .setTitle('Solicitud Almuerzo')
@@ -287,8 +289,18 @@ function formatMenuRowDate_(rawDate) {
 
 function getMenuDayEndpointPayload_(dateValue) {
   const dateStr = normalizeEndpointDate_(dateValue);
+  const state = serviceState_();
+  if (state.paused) {
+    return {
+      ok: true, fecha: dateStr, date: dateStr, label: formatDisplayDate_(dateStr),
+      existeMenu: false, exists: false, menu: {}, items: [], servicioPausado: true,
+      aviso: { titulo: state.title, subtitulo: state.subtitle, texto: state.text },
+      appVersion: APP_VERSION,
+      generadoEn: Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "yyyy-MM-dd'T'HH:mm:ss")
+    };
+  }
   const cacheKey = [
-    'MENU_DAY_ENDPOINT_V2',
+    'MENU_DAY_ENDPOINT_V3', state.revision,
     getRevisionValue_('APP_MENU_REVISION'),
     getRevisionValue_('APP_MENU_CATEGORIES_REVISION'),
     dateStr
@@ -345,6 +357,7 @@ function getMenuDayEndpointPayload_(dateValue) {
     date: dateStr,
     label: formatDisplayDate_(dateStr),
     existeMenu: items.length > 0,
+    servicioPausado: false,
     exists: items.length > 0,
     menu: menu,
     items: items,
@@ -371,8 +384,10 @@ function apiGetInitData(requestedDateStr, impersonateEmail) {
     const usersData = readSheetValues_(ss.getSheetByName('Usuarios'));
     const deptMap = getDepartmentMap_();
 
-    const activeUser = getUserInfo_(null, usersData, deptMap);
-    if (!activeUser) throw new Error("Usuario no encontrado.");
+    const activeUser = lookupUserInfo_(null, usersData, deptMap);
+    const service = serviceState_();
+    if (service.paused && !isGeneralAdmin_(activeUser)) return { ok: true, blocked: true, service };
+    if (!activeUser || activeUser.estado !== 'ACTIVO') throw new Error("Usuario no encontrado.");
     ensureOperationalConfigKeys_();
 
     let targetUser = activeUser;
@@ -394,6 +409,7 @@ function apiGetInitData(requestedDateStr, impersonateEmail) {
     const initCacheKey = getInitCacheKey_(activeUser.email, targetUser.email, requestedDateStr || '');
     const cachedResponse = readJsonCache_(initCacheKey);
     if (cachedResponse) {
+      cachedResponse.service = service;
       cachedResponse.chefGame = getChefGameState_(targetUser.email);
       return cachedResponse;
     }
@@ -436,6 +452,7 @@ function apiGetInitData(requestedDateStr, impersonateEmail) {
 
     const response = {
       ok: true,
+      service,
       nextBusinessDay: formatDate_(nextBizDay),
       user: targetUser,
       activeUser: activeUser,
@@ -477,7 +494,7 @@ function apiGetDateViewData(requestedDateStr, impersonateEmail) {
     const usersData = readSheetValues_(ss.getSheetByName('Usuarios'), 7);
     const deptMap = getDepartmentMap_();
     const activeUser = getUserInfo_(null, usersData, deptMap);
-    if (!activeUser) throw new Error("Usuario no encontrado.");
+    if (!activeUser || activeUser.estado !== 'ACTIVO') throw new Error("Usuario no encontrado.");
     ensureOperationalConfigKeys_();
 
     let targetUser = activeUser;
@@ -527,6 +544,7 @@ function apiCheckUserStatus() {
 
 function apiRequestAccess(data) {
   try {
+     requireRunning_();
      const email = Session.getActiveUser().getEmail().toLowerCase();
      if (!email.endsWith('@infotep.gob.do')) throw new Error("Dominio no permitido.");
 
@@ -569,7 +587,7 @@ function apiRequestAccess(data) {
            `,
            cta: { text: 'Ir al Panel de Administración', url: getAppUrl_() }
         });
-        sendEmail_(admins, "Almuerzo Pre-empacado | Nueva Solicitud de Acceso", html);
+        notifySafely_(admins, "Almuerzo Pre-empacado | Nueva Solicitud de Acceso", html);
      }
 
      // Notify User
@@ -583,7 +601,7 @@ function apiRequestAccess(data) {
         `,
         footerNote: 'Gracias por tu paciencia.'
      });
-     sendEmail_(email, "Almuerzo Pre-empacado | Solicitud Recibida", userHtml);
+     notifySafely_(email, "Almuerzo Pre-empacado | Solicitud Recibida", userHtml);
 
      invalidateUserInitCache_();
      return { ok: true };
@@ -592,15 +610,16 @@ function apiRequestAccess(data) {
 
 function apiSubmitOrder(payload) {
   try {
+    requireRunning_();
     const ss = SpreadsheetApp.getActive();
     const usersData = readSheetValues_(ss.getSheetByName('Usuarios'), 7);
     const activeUser = getUserAccessRecord_(null, usersData);
-    if (!activeUser) throw new Error("Usuario no encontrado.");
+    if (!activeUser || activeUser.estado !== 'ACTIVO') throw new Error("Usuario no encontrado.");
     let targetUser = activeUser;
 
     if (payload.impersonateEmail && activeUser.rol === 'ADMIN_DEP') {
        const checkUser = getUserAccessRecord_(payload.impersonateEmail, usersData);
-       if (checkUser && checkUser.departamentoId === activeUser.departamentoId) {
+       if (checkUser && checkUser.estado === 'ACTIVO' && checkUser.departamentoId === activeUser.departamentoId) {
           targetUser = checkUser;
        } else {
           throw new Error("No tienes permiso para pedir por este usuario.");
@@ -613,7 +632,10 @@ function apiSubmitOrder(payload) {
     }
 
     validateOrderRules_(payload);
-    const savedOrder = saveOrderToSheet_(targetUser, dateStr, payload, activeUser.email);
+    const savedOrder = withOpsLock_(() => {
+      requireRunning_();
+      return saveOrderToSheet_(targetUser, dateStr, payload, activeUser.email);
+    });
     invalidateUserInitCache_();
     return { ok: true, order: savedOrder };
   } catch (e) {
@@ -623,9 +645,11 @@ function apiSubmitOrder(payload) {
 
 function apiCancelOrder(orderId) {
   try {
+    requireRunning_();
     const activeEmail = Session.getActiveUser().getEmail().toLowerCase();
 
     const result = cancelOrderRecordById_(orderId, function(orderSnapshot) {
+      if (!isDateOpenForOrdering_(orderSnapshot.date)) throw new Error('Ya pasó la hora de cierre para cancelar.');
       return String(orderSnapshot.email).toLowerCase() === activeEmail;
     });
 
@@ -1321,7 +1345,7 @@ function apiSyncChefGameState(payload) {
   }
 }
 
-function scheduledSendReminders() {
+function sendRemindersForToday_() {
   // Only run on business days
   if (!isTodayBusinessDay_()) {
      console.log("Skipping scheduledSendReminders: Not a business day.");
@@ -1375,11 +1399,17 @@ function scheduledSendReminders() {
   const limitStr = Utilities.formatDate(limitDate, Session.getScriptTimeZone(), 'hh:mm a');
   const appUrl = getAppUrl_();
 
-  uData.slice(1).forEach(row => {
-    const email = String(row[0]).toLowerCase();
+  const recipients = new Set();
+  const batch = claimReminderBatch_(dateStr);
+  if (!batch) return;
+  const errors = [];
+  let sent = 0;
+  for (const row of uData.slice(1)) {
+    const email = String(row[0]).trim().toLowerCase();
     const estado = row[4];
-    const prefs = JSON.parse(row[5] || '{}');
-    if (estado === 'ACTIVO' && !orderedEmails.has(email) && prefs.reminders !== false) {
+    const prefs = safeParseJsonObject_(row[5]);
+    if (estado === 'ACTIVO' && email && !recipients.has(email) && !orderedEmails.has(email) && prefs.reminders !== false) {
+      recipients.add(email);
       const userName = row[1] ? row[1].split(' ')[0] : 'Colaborador'; // First name
 
       const html = getEmailTemplate_({
@@ -1397,38 +1427,21 @@ function scheduledSendReminders() {
          footerNote: 'Si ya no deseas recibir estos recordatorios, puedes desactivarlos en la configuración de la App dando clic en el botón de notificaciones (🔔).'
       });
 
-      sendEmail_(email, "Almuerzo Pre-empacado | Recordatorio de pedido", html);
+      try {
+        if (!sendEmail_(email, "Almuerzo Pre-empacado | Recordatorio de pedido", html)) break;
+        sent++;
+      } catch (error) {
+        errors.push(email + ' · ' + error.message);
+      }
     }
-  });
-}
-
-function scheduledDailyClose() {
-  const testRun = isTestEmailMode_();
-
-  if (!testRun && !isTodayBusinessDay_()) {
-     console.log("Skipping scheduledDailyClose: Not a business day.");
-     return;
   }
-
-  try {
-    if (testRun) validateTestEmailConfig_();
-    const dateStr = getDailyCloseTargetDate_();
-    if (!dateStr) return;
-
-    runDailyCloseReportEmails_(dateStr, {
-      testRun: testRun,
-      includeMaintenance: !testRun,
-      source: 'scheduled'
-    });
-  } catch (e) {
-    console.error("scheduledDailyClose error: " + e.message);
-  }
+  finishReminderBatch_(batch, sent, errors);
 }
 
 function apiSendDailyCloseEmailsTest() {
   try {
-    const admin = getUserInfo_();
-    if (!admin || admin.rol !== 'ADMIN_GEN') throw new Error("Permiso denegado.");
+    const admin = requireGeneralAdmin_();
+    requireRunning_();
 
     validateTestEmailConfig_();
     const dateStr = getDailyCloseTargetDate_();
@@ -1437,7 +1450,7 @@ function apiSendDailyCloseEmailsTest() {
     return runDailyCloseReportEmails_(dateStr, {
       testRun: true,
       includeMaintenance: false,
-      source: 'admin-ui'
+      source: 'admin-ui', actor: admin.email
     });
   } catch (e) {
     return { ok: false, msg: e.message };
@@ -1445,6 +1458,8 @@ function apiSendDailyCloseEmailsTest() {
 }
 
 function testSendDailyCloseEmails() {
+  requireAutomationOwner_();
+  requireRunning_();
   validateTestEmailConfig_();
   const dateStr = getDailyCloseTargetDate_();
   if (!dateStr) throw new Error("No se encontro una fecha habil para probar.");
@@ -1471,121 +1486,6 @@ function validateTestEmailConfig_() {
   }
 }
 
-function runDailyCloseReportEmails_(dateStr, options) {
-  const opts = options || {};
-  const testRun = opts.testRun === true;
-  const normalizedDate = normalizeReportDate_(dateStr);
-  const ss = SpreadsheetApp.getActive();
-  const deptMap = getDepartmentMap_();
-  const ordersData = readSheetValues_(ss.getSheetByName('Pedidos'), 11);
-  const usersData = readSheetValues_(ss.getSheetByName('Usuarios'), 7);
-  const codeMap = getUserCodeMap_(usersData);
-  const orders = sortOrdersForGeneralReport_(getOrdersByDateDetailed_(normalizedDate, {
-    ordersData: ordersData,
-    deptMap: deptMap,
-    codeMap: codeMap
-  }));
-  const byDept = groupOrdersByDepartment_(orders);
-  const deptSummary = getDepartmentOrderSummary_(byDept, deptMap);
-  const backupFolder = (!testRun && orders.length > 0) ? getDailyBackupFolder_(normalizedDate) : null;
-  const deptAdminsMap = getDepartmentAdminsMap_(usersData);
-  const formattedDate = Utilities.formatDate(new Date(normalizedDate + 'T12:00:00'), Session.getScriptTimeZone(), 'dd/MM/yyyy');
-  const fileDate = Utilities.formatDate(new Date(normalizedDate + 'T12:00:00'), Session.getScriptTimeZone(), 'dd-MM-yyyy');
-
-  let departmentEmailsSent = 0;
-  let departmentReportsSaved = 0;
-
-  deptSummary.forEach(summary => {
-    const deptId = summary.id;
-    const deptName = summary.name;
-    const deptOrders = byDept[deptId] || [];
-    const recipients = getDepartmentReportRecipients_(deptId, deptAdminsMap);
-    const fileName = `[${deptName} - ${fileDate}]`;
-    let tempSS = null;
-
-    try {
-      tempSS = createReportFromTemplate_(deptName, normalizedDate, deptOrders);
-
-      if (!testRun && backupFolder) {
-        const pdfBlob = exportSheetToPdfBlob_(tempSS);
-        pdfBlob.setName(`${fileName}.pdf`);
-        backupFolder.createFile(pdfBlob);
-        departmentReportsSaved++;
-      }
-
-      if (recipients.to || recipients.cc) {
-        const excelBlob = exportSheetToExcelBlob_(tempSS);
-        excelBlob.setName(`${fileName}.xlsx`);
-
-        const toList = recipients.to || recipients.cc;
-        const ccList = recipients.to ? recipients.cc : '';
-        const html = getEmailTemplate_({
-           title: `Reporte ${deptName}`,
-           subtitle: `Pedidos para el ${formattedDate}`,
-           body: `
-             <p>Buenas tardes estimados,</p>
-             <p>Hay <strong>${deptOrders.length}</strong> pedidos registrados del departamento de <strong>${escapeHtml_(deptName)}</strong> para el dia <strong>${formattedDate}</strong>.</p>
-             <p>Favor revisar el archivo Excel adjunto para mas detalles sobre los platos solicitados.</p>
-             <p>Cualquier duda, estamos a la orden.</p>
-           `,
-           footerNote: testRun ? 'Correo de prueba. No se genero respaldo ni cierre real.' : 'Este reporte se genera automaticamente al cierre de pedidos.'
-        });
-
-        sendEmail_(toList, `Almuerzo Pre-empacado | Reporte Almuerzo ${deptName} - ${normalizedDate}`, html, ccList, [excelBlob]);
-        departmentEmailsSent++;
-      } else {
-        console.warn(`No recipients found for department ${deptName} (${deptId}).`);
-      }
-    } catch(e) {
-      console.error(`Error processing report for ${deptName}: ${e.message}`);
-    } finally {
-      trashTempSpreadsheet_(tempSS);
-    }
-  });
-
-  let generalExcelBlob = null;
-  let generalReportSaved = false;
-  if (orders.length > 0) {
-    try {
-      const generalArtifacts = createGeneralReportArtifactsWithRetry_(normalizedDate, fileDate, orders, byDept, deptSummary, backupFolder, testRun);
-      generalExcelBlob = generalArtifacts.excelBlob;
-      generalReportSaved = generalArtifacts.reportSaved;
-    } catch (e) {
-      console.error(`Error processing general report after retries: ${e.message}`);
-    }
-  }
-
-  if (orders.length > 0 && String(getConfigValue_('ADMIN_EMAILS') || '').trim() && !generalExcelBlob) {
-    throw new Error("No se pudo generar el Excel consolidado del resumen general. No se envio el resumen administrativo sin adjunto.");
-  }
-
-  const adminSummarySent = sendDailyAdminSummary_(normalizedDate, {
-    orders: orders,
-    deptSummary: deptSummary,
-    attachments: generalExcelBlob ? [generalExcelBlob] : [],
-    copyRecipients: getDailySummaryCopyRecipients_(),
-    testRun: testRun
-  });
-
-  if (opts.includeMaintenance !== false && !testRun) {
-    checkMenuIntegrity_();
-  }
-
-  return {
-    ok: true,
-    testRun: testRun,
-    date: normalizedDate,
-    orderCount: orders.length,
-    departmentCount: deptSummary.length,
-    departmentEmailsSent: departmentEmailsSent,
-    departmentReportsSaved: departmentReportsSaved,
-    generalReportSaved: generalReportSaved,
-    adminSummarySent: adminSummarySent,
-    msg: testRun
-      ? `Prueba enviada para ${formattedDate}. No se guardaron respaldos ni se ejecuto mantenimiento.`
-      : `Reportes enviados para ${formattedDate}.`
-  };
-}
 
 // === ADMIN API ===
 
@@ -1752,8 +1652,8 @@ function apiSaveMenuCategory(categoryData) {
 
 function apiSaveConfig(configData) {
    try {
-     const admin = getUserInfo_();
-     if (!admin || admin.rol !== 'ADMIN_GEN') throw new Error("Permiso denegado.");
+     const admin = requireGeneralAdmin_();
+     validateSchedule_(configData);
 
      ensureOperationalConfigKeys_();
      // This key is managed only by Calendario; ignore stale Config form copies.
@@ -1831,7 +1731,8 @@ function apiSaveConfig(configData) {
      _configCache = null;
 
      if (timeChanged) {
-        reinstallTimeTriggers_();
+        SpreadsheetApp.flush();
+        queueSchedule_(admin.email);
      }
 
      invalidateMenuDataCache_();
@@ -1956,6 +1857,10 @@ function apiAdminSaveUser(userData) {
      }
   }
 
+  if (admin.rol === 'ADMIN_DEP' && (userData.rol === 'ADMIN_GEN' ||
+      (rowIdx > 0 && (data[rowIdx - 1][3] === 'ADMIN_GEN' || data[rowIdx - 1][2] !== admin.departamentoId)))) {
+    throw new Error('No puedes administrar esta cuenta.');
+  }
   // Validate Code
   if (!userData.codigo || !/^\d{4}$/.test(userData.codigo)) throw new Error("El código es obligatorio y debe tener 4 dígitos.");
 
@@ -1994,7 +1899,7 @@ function apiAdminSaveUser(userData) {
         `,
         cta: { text: 'Ingresar a la App', url: getAppUrl_() }
      });
-     sendEmail_(userData.email, "Almuerzo Pre-empacado | Acceso Aprobado", html);
+     notifySafely_(userData.email, "Almuerzo Pre-empacado | Acceso Aprobado", html);
   }
 
   invalidateUserInitCache_();
@@ -2009,7 +1914,7 @@ function apiAdminDeleteUser(email) {
    const data = sh.getDataRange().getValues();
    for(let i=1; i<data.length; i++) {
       if (String(data[i][0]).toLowerCase() === String(email).toLowerCase()) {
-         if (admin.rol === 'ADMIN_DEP' && data[i][2] !== admin.departamentoId) throw new Error("Denegado");
+         if (admin.rol === 'ADMIN_DEP' && (data[i][2] !== admin.departamentoId || data[i][3] === 'ADMIN_GEN')) throw new Error("Denegado");
          sh.getRange(i+1, 5).setValue('INACTIVO');
          invalidateUserInitCache_();
          return { ok: true };
@@ -2019,6 +1924,7 @@ function apiAdminDeleteUser(email) {
 }
 
 function apiAdminCancelOrder(orderId) {
+  requireRunning_();
   const usersData = readSheetValues_(SpreadsheetApp.getActive().getSheetByName('Usuarios'), 7);
   const admin = getUserAccessRecord_(null, usersData);
   if (!admin || !['ADMIN_GEN', 'ADMIN_DEP'].includes(admin.rol)) throw new Error("Permiso denegado.");
@@ -2346,6 +2252,8 @@ function getActiveNotificationUsers_(usersData) {
 }
 
 function notifyUsersMenuAvailable_(dateStr, menuItems, usersData) {
+  if (serviceState_().paused) return 0;
+  let sent = 0;
   if (!isFutureDateString_(dateStr)) return 0;
 
   const recipients = getActiveNotificationUsers_(usersData);
@@ -2369,13 +2277,15 @@ function notifyUsersMenuAvailable_(dateStr, menuItems, usersData) {
       footerNote: 'Recibes este correo porque tienes las notificaciones activas en la app.'
     });
 
-    sendEmail_(user.email, `Almuerzo Pre-empacado | Menu disponible ${dateStr}`, html);
+    if (notifySafely_(user.email, `Almuerzo Pre-empacado | Menu disponible ${dateStr}`, html)) sent++;
   });
 
-  return recipients.length;
+  return sent;
 }
 
 function notifyUsersBulkMenuAvailable_(menuDays, usersData) {
+  if (serviceState_().paused) return 0;
+  let sent = 0;
   const days = (menuDays || [])
     .filter(day => day && day.date && isFutureDateString_(day.date) && day.items && day.items.length > 0)
     .slice()
@@ -2417,10 +2327,10 @@ function notifyUsersBulkMenuAvailable_(menuDays, usersData) {
       footerNote: 'Recibes este correo porque tienes las notificaciones activas en la app.'
     });
 
-    sendEmail_(user.email, `Almuerzo Pre-empacado | Menu semanal disponible ${firstDate}`, html);
+    if (notifySafely_(user.email, `Almuerzo Pre-empacado | Menu semanal disponible ${firstDate}`, html)) sent++;
   });
 
-  return recipients.length;
+  return sent;
 }
 
 function notifyMenuChangedCancellations_(dateStr, orders) {
@@ -2447,8 +2357,7 @@ function notifyMenuChangedCancellations_(dateStr, orders) {
       footerNote: 'Este aviso se envia aunque las notificaciones esten desactivadas porque afecta un pedido activo.'
     });
 
-    sendEmail_(order.email, `Almuerzo Pre-empacado | Pedido cancelado por cambio de menu ${dateStr}`, html);
-    sent++;
+    if (notifySafely_(order.email, `Almuerzo Pre-empacado | Pedido cancelado por cambio de menu ${dateStr}`, html)) sent++;
   });
 
   return sent;
@@ -2476,8 +2385,7 @@ function notifyLunchSuspendedCancellations_(dateStr, orders, reason) {
       footerNote: 'Este aviso se envia aunque las notificaciones esten desactivadas porque afecta un pedido activo.'
     });
 
-    sendEmail_(order.email, `Almuerzo Pre-empacado | Almuerzo suspendido ${dateStr}`, html);
-    sent++;
+    if (notifySafely_(order.email, `Almuerzo Pre-empacado | Almuerzo suspendido ${dateStr}`, html)) sent++;
   });
 
   return sent;
@@ -2820,8 +2728,10 @@ function apiDeleteHoliday(dateStr) {
 // === UTILS ===
 
 function apiHeartbeat() {
-  const user = getUserInfo_();
-  if (!user || user.estado !== 'ACTIVO') return { count: null };
+  const user = lookupUserInfo_();
+  const service = serviceState_();
+  if (service.paused && !isGeneralAdmin_(user)) return { count: null, blocked: true, service };
+  if (!user || user.estado !== 'ACTIVO') return { count: null, denied: true };
 
   const lock = LockService.getScriptLock();
   // Background presence writes use a short lock to avoid cache write collisions.
@@ -2850,7 +2760,7 @@ function apiHeartbeat() {
       cache.put(KEY, JSON.stringify(cleanSessions), 21600);
 
       if (user.rol === 'ADMIN_GEN') {
-         return { count: count };
+         return { count: count, service };
       }
       
     } catch (e) {
@@ -2860,11 +2770,18 @@ function apiHeartbeat() {
     }
   }
   
-  return { count: null };
+  return { count: null, service };
 }
 
 function getUserInfo_(targetEmail, usersData, deptMap) {
+  const user = lookupUserInfo_(targetEmail, usersData, deptMap);
+  if (!targetEmail && !isGeneralAdmin_(user)) requireRunning_();
+  return user;
+}
+
+function lookupUserInfo_(targetEmail, usersData, deptMap) {
   const email = targetEmail ? targetEmail.toLowerCase() : Session.getActiveUser().getEmail().toLowerCase();
+  if (!email) return null;
   const data = usersData || SpreadsheetApp.getActive().getSheetByName('Usuarios').getDataRange().getValues();
   const currentDeptMap = deptMap || getDepartmentMap_();
 
@@ -3697,7 +3614,7 @@ function getOrderKitchenNote_(detail) {
   return String(detail.comentarios || '').trim();
 }
 
-function getHolidaysList_() {
+function getHolidaysList_(since) {
    const sh = SpreadsheetApp.getActive().getSheetByName('DiasLibres');
    if(!sh) return [];
    return sh.getDataRange().getValues().slice(1)
@@ -3706,7 +3623,7 @@ function getHolidaysList_() {
          try { return { date: formatMenuRowDate_(r[0]), desc: r[1] }; }
          catch(e) { return null; }
       })
-      .filter(h => h && h.date >= formatDate_(new Date())); // Only future for list
+      .filter(h => h && h.date >= (since || formatDate_(new Date())));
 }
 
 function getExcludedGoogleHolidayDates_() {
@@ -3720,19 +3637,19 @@ function getExcludedGoogleHolidayDates_() {
   }
 }
 
-function getGoogleHolidayData_() {
-  const key = 'GOOGLE_HOLIDAYS_V1:' + getTodayYmd_();
+function getGoogleHolidayData_(since) {
+  const key = 'GOOGLE_HOLIDAYS_V1:' + (since || getTodayYmd_());
   const cached = readJsonCache_(key);
   if (cached) return cached;
   try {
-    const calendar = CalendarApp.getCalendarById('es.do#holiday@group.v.calendar.google.com');
+    const calendar = CalendarApp.getCalendarById('es-us.do#holiday@group.v.calendar.google.com');
     if (!calendar) throw new Error('Calendario no accesible.');
-    const start = new Date(getTodayYmd_() + 'T00:00:00');
+    const start = new Date((since || getTodayYmd_()) + 'T00:00:00');
     const end = new Date(start); end.setFullYear(end.getFullYear() + 1);
     const byDate = {};
     calendar.getEvents(start, end).forEach(event => {
       const date = formatDate_(event.getStartTime());
-      if (date < getTodayYmd_()) return;
+      if (date < (since || getTodayYmd_())) return;
       if (!byDate[date]) byDate[date] = [];
       const title = normalizeMenuText_(event.getTitle()) || 'Feriado de Google';
       if (!byDate[date].includes(title)) byDate[date].push(title);
@@ -3746,9 +3663,9 @@ function getGoogleHolidayData_() {
   }
 }
 
-function getHolidayState_() {
-  const holidays = getHolidaysList_();
-  const calendar = getGoogleHolidayData_();
+function getHolidayState_(since) {
+  const holidays = getHolidaysList_(since);
+  const calendar = getGoogleHolidayData_(since);
   const excluded = new Set(getExcludedGoogleHolidayDates_());
   const manualDates = new Set(holidays.map(h => h.date));
   const effective = new Set(manualDates);
@@ -4114,6 +4031,13 @@ function getOrderSnapshotByRow_(sheet, rowIdx) {
 }
 
 function cancelOrderRecordById_(orderId, canCancelFn) {
+  return withOpsLock_(() => {
+    requireRunning_();
+    return cancelOrderRecordUnlocked_(orderId, canCancelFn);
+  });
+}
+
+function cancelOrderRecordUnlocked_(orderId, canCancelFn) {
   const sh = SpreadsheetApp.getActive().getSheetByName('Pedidos');
   const rowIdx = findOrderRowById_(sh, orderId);
   if (!rowIdx) return { found: false };
@@ -4165,7 +4089,14 @@ function saveOrderToSheet_(user, dateStr, selection, creatorEmail) {
   };
 }
 
+// El dato que originó la notificación ya quedó guardado. El cierre usa sendEmail_ directamente.
+function notifySafely_(to, subject, html) {
+  try { return sendEmail_(to, subject, html); }
+  catch (e) { console.error('Aviso no enviado', e.message); return false; }
+}
+
 function sendEmail_(to, subject, htmlBody, cc, attachments) {
+  if (serviceState_().paused) return false;
   const testMode = isTestEmailMode_();
   const testDest = String(getConfigValue_('TEST_EMAIL_DEST') || '').trim();
   const senderName = getConfigValue_('MAIL_SENDER_NAME');
@@ -4173,7 +4104,7 @@ function sendEmail_(to, subject, htmlBody, cc, attachments) {
   const recipient = testMode ? testDest : to;
   if (!recipient) {
     if (testMode) console.warn("TEST_EMAIL_MODE activo sin TEST_EMAIL_DEST. Correo no enviado a destinatarios reales.");
-    return;
+    throw new Error('No hay destinatario para el correo.');
   }
 
   const finalSubject = testMode ? `[TEST] ${subject}` : subject;
@@ -4212,11 +4143,9 @@ function sendEmail_(to, subject, htmlBody, cc, attachments) {
      }
   }
 
-  try {
-    MailApp.sendEmail(options);
-  } catch(e) {
-    console.error("Email error: " + e.message);
-  }
+  if (serviceState_().paused) return false;
+  MailApp.sendEmail(options);
+  return true;
 }
 
 // === EMAIL SYSTEM ===
@@ -4402,8 +4331,7 @@ function sendDailyAdminSummary_(dateStr, context) {
         cta: { text: 'Ver Panel Administrativo', url: getAppUrl_() },
         footerNote: ctx.testRun ? 'Correo de prueba. No se generaron respaldos permanentes.' : ''
      });
-    sendEmail_(admins, `Almuerzo Pre-empacado | Resumen Pedidos ${dateStr}`, html, copyRecipients, attachments);
-    return true;
+    return sendEmail_(admins, `Almuerzo Pre-empacado | Resumen Pedidos ${dateStr}`, html, copyRecipients, attachments);
   }
   return false;
 }
@@ -4718,44 +4646,6 @@ function trashTempSpreadsheet_(ss) {
   }
 }
 
-function createGeneralReportArtifactsWithRetry_(dateStr, fileDate, orders, byDept, deptSummary, backupFolder, testRun) {
-  return runSpreadsheetTransientRetry_('general daily report', function() {
-    return createGeneralReportArtifacts_(dateStr, fileDate, orders, byDept, deptSummary, backupFolder, testRun);
-  });
-}
-
-function createGeneralReportArtifacts_(dateStr, fileDate, orders, byDept, deptSummary, backupFolder, testRun) {
-  let generalSS = null;
-  try {
-    generalSS = createAllDepartmentsReportFromTemplate_(dateStr, orders, byDept, deptSummary);
-    const generalFileName = `[Resumen general - ${fileDate}]`;
-    let excelBlob = null;
-    let reportSaved = false;
-
-    if (String(getConfigValue_('ADMIN_EMAILS') || '').trim()) {
-      excelBlob = exportSheetToExcelBlob_(generalSS);
-      excelBlob.setName(`${generalFileName}.xlsx`);
-    }
-
-    if (!testRun && backupFolder) {
-      try {
-        const pdfBlob = exportSheetToPdfBlob_(generalSS, generalSS.getSheets()[0]);
-        pdfBlob.setName(`${generalFileName}.pdf`);
-        backupFolder.createFile(pdfBlob);
-        reportSaved = true;
-      } catch (e) {
-        console.error(`Error saving general report PDF backup: ${e.message}`);
-      }
-    }
-
-    return {
-      excelBlob: excelBlob,
-      reportSaved: reportSaved
-    };
-  } finally {
-    trashTempSpreadsheet_(generalSS);
-  }
-}
 
 function runSpreadsheetTransientRetry_(label, operation, options) {
   const opts = options || {};
@@ -4946,8 +4836,9 @@ function fillReportSheet_(sh, deptName, dateStr, orders, options) {
   applyReportSheetSizing_(sh, rows, reportCategories);
 }
 
+let reportCategorySnapshot_ = null;
 function getReportCategories_(orders) {
-  const configured = getMenuCategories_(true);
+  const configured = reportCategorySnapshot_ || getMenuCategories_(true);
   const byId = {};
   configured.forEach(category => { byId[category.id] = category; });
   const categoryIds = configured.map(category => category.id);
@@ -5043,9 +4934,10 @@ function exportSheetToExcelBlob_(ss) {
   return response.getBlob();
 }
 
-function getDailyBackupFolder_(dateStr) {
+function getDailyBackupFolder_(dateStr, readOnly) {
   let rootId = getConfigValue_('BACKUP_FOLDER_ID');
   if (!rootId) {
+     if (readOnly) return null;
      const ssFile = DriveApp.getFileById(SpreadsheetApp.getActive().getId());
      const parents = ssFile.getParents();
      if (parents.hasNext()) {
@@ -5071,39 +4963,14 @@ function getDailyBackupFolder_(dateStr) {
   const year = String(d.getFullYear());
   const month = String(d.getMonth() + 1).padStart(2, '0');
 
-  let yFolder = rootFolder.getFoldersByName(year).hasNext() ? rootFolder.getFoldersByName(year).next() : rootFolder.createFolder(year);
-  let mFolder = yFolder.getFoldersByName(month).hasNext() ? yFolder.getFoldersByName(month).next() : yFolder.createFolder(month);
-
-  return mFolder;
-}
-
-/**
- * Instala TODOS los triggers necesarios (Time-based y Edit-based).
- * Ejecutar esto manualmente una vez para inicializar.
- */
-function installTriggers() {
-  const ss = SpreadsheetApp.getActive();
-
-  // 1. Manage Spreadsheet OnEdit Trigger (Persistent)
-  const triggers = ScriptApp.getProjectTriggers();
-  let onEditExists = false;
-
-  triggers.forEach(t => {
-    if (t.getHandlerFunction() === 'onSpreadsheetEdit') {
-      onEditExists = true;
-    }
-  });
-
-  if (!onEditExists) {
-    ScriptApp.newTrigger('onSpreadsheetEdit')
-      .forSpreadsheet(ss)
-      .onEdit()
-      .create();
-    console.log("Trigger 'onSpreadsheetEdit' instalado.");
+  let folder = rootFolder;
+  for (const name of [year, month]) {
+    const matches = folder.getFoldersByName(name);
+    if (!matches.hasNext() && readOnly) return null;
+    folder = matches.hasNext() ? matches.next() : folder.createFolder(name);
+    if (matches.hasNext()) throw new Error('Hay carpetas de respaldo duplicadas. Revisa Drive.');
   }
-
-  // 2. Install Time Triggers
-  reinstallTimeTriggers_();
+  return folder;
 }
 
 function parseTime_(val, defH, defM) {
@@ -5159,86 +5026,6 @@ function getReportSendTimeForDay_(dayOfWeek) {
    }
    const regularVal = getConfigValue_('HORA_ENVIO');
    return parseTime_(regularVal, 15, 0);
-}
-
-function reinstallTimeTriggers_() {
-  const triggers = ScriptApp.getProjectTriggers();
-  // Delete only time triggers (scheduledSendReminders, scheduledDailyClose)
-  const targets = ['scheduledSendReminders', 'scheduledDailyClose'];
-
-  triggers.forEach(t => {
-    if (targets.includes(t.getHandlerFunction())) {
-      ScriptApp.deleteTrigger(t);
-    }
-  });
-
-  // Recordatorios (HORA_RECORDATORIO)
-  const recTime = parseTime_(getConfigValue_('HORA_RECORDATORIO'), 13, 0); // Default 1:00 PM
-  ScriptApp.newTrigger('scheduledSendReminders')
-    .timeBased()
-    .everyDays(1)
-    .atHour(recTime.h)
-    .nearMinute(recTime.m)
-    .create();
-
-  // Cierre y Reportes (HORA_ENVIO regular y HORA_ENVIO_VIERNES)
-  const sendRegular = getReportSendTimeForDay_(1); // Lunes a Jueves
-  const sendFriday = getReportSendTimeForDay_(5);  // Viernes
-
-  if (sendRegular.h === sendFriday.h && sendRegular.m === sendFriday.m) {
-    ScriptApp.newTrigger('scheduledDailyClose')
-      .timeBased()
-      .everyDays(1)
-      .atHour(sendRegular.h)
-      .nearMinute(sendRegular.m)
-      .create();
-    console.log(`Trigger diario de cierre instalado a las ${sendRegular.h}:${sendRegular.m}`);
-  } else {
-    const monThuDays = [
-      ScriptApp.WeekDay.MONDAY,
-      ScriptApp.WeekDay.TUESDAY,
-      ScriptApp.WeekDay.WEDNESDAY,
-      ScriptApp.WeekDay.THURSDAY
-    ];
-    monThuDays.forEach(day => {
-      ScriptApp.newTrigger('scheduledDailyClose')
-        .timeBased()
-        .onWeekDay(day)
-        .atHour(sendRegular.h)
-        .nearMinute(sendRegular.m)
-        .create();
-    });
-
-    ScriptApp.newTrigger('scheduledDailyClose')
-      .timeBased()
-      .onWeekDay(ScriptApp.WeekDay.FRIDAY)
-      .atHour(sendFriday.h)
-      .nearMinute(sendFriday.m)
-      .create();
-
-    console.log(`Triggers semanales de cierre instalados. Lun-Jue: ${sendRegular.h}:${sendRegular.m}, Vie: ${sendFriday.h}:${sendFriday.m}`);
-  }
-
-  console.log(`Triggers de tiempo reinstalados. Recordatorio: ${recTime.h}:${recTime.m}`);
-}
-
-function onSpreadsheetEdit(e) {
-  // Check if edit is in Config sheet
-  const range = e.range;
-  const sheet = range.getSheet();
-  if (sheet.getName() !== 'Config') return;
-
-  const row = range.getRow();
-  if (row <= 1) return; // Header
-
-  const key = sheet.getRange(row, 1).getValue();
-  const watchedKeys = ['HORA_RECORDATORIO', 'HORA_ENVIO', 'HORA_ENVIO_VIERNES', 'MINUTOS_PREV_CIERRE', 'MINUTOS_PREV_CIERRE_VIERNES'];
-  if (watchedKeys.includes(key)) {
-    console.log(`Detectado cambio en ${key}. Reinstalando triggers...`);
-    // Invalidate Cache
-    _configCache = null;
-    reinstallTimeTriggers_();
-  }
 }
 
 function getAppUrl_() {
